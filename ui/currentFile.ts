@@ -176,3 +176,37 @@ export function topmostFile(tops: readonly CardTop[]): string | null {
 
   return (reached ?? ordered[0])?.path ?? null;
 }
+
+/**
+ * Where the column goes once files have been marked viewed, if anywhere.
+ *
+ * GitHub's rule, because that is the page a reviewer arrives with in their
+ * hands. Ticking the file being read folds it and puts the *next* file at the
+ * top: the reviewer said they were done with this one, and the next one is
+ * what they are here for. Ticking a file lower on the screen moves nothing,
+ * because the reviewer is still reading the one above it.
+ *
+ * "Being read" is {@link topmostFile}, measured before the fold. Afterwards is
+ * too late: `CodeView` answers a fold by holding the next card still, which
+ * leaves the folded header hundreds of pixels down and some *other* card at the
+ * top — the column would then be asking which file the fold had already pushed
+ * there, rather than which one the reviewer ticked.
+ *
+ * `marked` is every file this one change folded, because a folder ticked in the
+ * tree marks several at once and the place to go is past all of them rather
+ * than onto the next of the batch. The last file has no next one, and comes
+ * back to the top itself, the way folding it by hand does.
+ *
+ * Null when the column should stay where it is.
+ */
+export function afterMarkedViewed(
+  tops: readonly CardTop[],
+  order: readonly string[],
+  marked: ReadonlySet<string>,
+): string | null {
+  const reading = topmostFile(tops);
+  if (reading === null || !marked.has(reading)) return null;
+  const at = order.indexOf(reading);
+  if (at === -1) return null;
+  return order.slice(at + 1).find((path) => !marked.has(path)) ?? reading;
+}

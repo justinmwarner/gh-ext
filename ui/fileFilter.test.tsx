@@ -72,6 +72,29 @@ const pastScrollSuspension = () =>
     await new Promise((resolve) => setTimeout(resolve, 150));
   });
 
+/**
+ * Lay the column out the way a browser has it after one `j`: the first file's
+ * header at the top, the other two further down the screen.
+ *
+ * Needed by a test that ticks a card *below* the file being read. jsdom lays
+ * nothing out, so every header measures as sitting at the top and the column
+ * takes the one registered last as the file being read — and ticking the file
+ * being read goes on to the next one (`afterMarkedViewed` in
+ * `ui/currentFile.ts`), which is a move. Everything that is not a card header
+ * keeps jsdom's zero.
+ */
+function laidOutBelowTheFirst() {
+  const tops: Record<string, number> = { 'src/app.ts': 26, 'src/old.ts': 300, 'src/zed.ts': 600 };
+  const real = Element.prototype.getBoundingClientRect;
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (
+    this: Element,
+  ) {
+    const top = tops[this.getAttribute('data-file-card') ?? ''];
+    if (top === undefined) return real.call(this);
+    return { top, bottom: top + 38, height: 38, left: 0, right: 800, width: 800 } as DOMRect;
+  });
+}
+
 /** Open the funnel, press each named row, and put the menu away again. */
 async function filterBy(user: ReturnType<typeof userEvent.setup>, ...rows: RegExp[]) {
   await user.click(screen.getByRole('button', { name: 'File filters' }));
@@ -115,6 +138,7 @@ describe('filtering the review', () => {
     await filterBy(user, /^Hide viewed files/);
 
     await user.keyboard('j');
+    laidOutBelowTheFirst();
     await user.keyboard('v');
     await waitFor(() => {
       expect(
@@ -122,13 +146,17 @@ describe('filtering the review', () => {
       ).toBe(true);
     });
 
-    // Still here: it is the file the reviewer is looking at, and an accidental
-    // tick has to be on screen to be undone.
+    // The tick goes on to the next file, the way GitHub's does, and the
+    // review goes with the column.
+    await waitFor(() => expect(currentFile()).toBe('src/old.ts'));
+
+    // Still here, all the same. The column moved, the reviewer did not: an
+    // accidental tick has to be on screen to be undone.
     expect(treeRow('src/app.ts')).not.toBeNull();
 
     await user.keyboard('j');
 
-    expect(currentFile()).toBe('src/old.ts');
+    expect(currentFile()).toBe('src/zed.ts');
     await waitFor(() => expect(treeRow('src/app.ts')).toBeNull());
   });
 
@@ -141,6 +169,7 @@ describe('filtering the review', () => {
     await filterBy(user, /^Hide viewed files/);
     await user.keyboard('j');
     await pastScrollSuspension();
+    laidOutBelowTheFirst();
 
     await user.click(screen.getByRole('checkbox', { name: /src\/old\.ts/ }));
     await waitFor(() => {
@@ -210,6 +239,7 @@ describe('filtering the review', () => {
     render(<Shell retry={() => {}} payload={payload()} />);
     await user.keyboard('j');
     await pastScrollSuspension();
+    laidOutBelowTheFirst();
     await user.click(screen.getByRole('checkbox', { name: /src\/old\.ts/ }));
     await waitFor(() => {
       expect((screen.getByRole('checkbox', { name: /src\/old\.ts/ }) as HTMLInputElement).checked).toBe(true);

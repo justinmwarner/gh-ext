@@ -3166,6 +3166,100 @@ test('folding the file being read, from its pinned header, stays on that file', 
 });
 
 /**
+ * Marking the file being read viewed goes on to the next file, as GitHub does.
+ *
+ * The same starting place as the fold above, part-way down a file with its
+ * header pinned, and a different answer on purpose: folding by hand is putting
+ * a file away, ticking it is saying it is done. Before this the tick left the
+ * scroll to `CodeView`, which held the next card wherever it had been — often
+ * well down the screen, under the end of the file before.
+ */
+test('marking the file being read viewed goes on to the next file', async ({
+  context,
+  extensionId,
+  api,
+}) => {
+  const page = await context.newPage();
+  await openReview(page, extensionId);
+
+  const path = 'src/app.ts';
+  const next = columnAt(COLUMN_ORDER.indexOf(path) + 1);
+  await goToFile(page, path);
+
+  const view = page.locator(VIEW);
+  const start = await view.evaluate((node) => node.scrollTop);
+  await scrollTo(page, start + 120);
+  const origin = (await view.boundingBox())?.y ?? 0;
+  expect((await diffFor(page, path).boundingBox())?.y ?? 0).toBeLessThan(origin);
+
+  // At the pointer, where the pinned header is, rather than through `check()`,
+  // which would scroll the box into view on its own first.
+  const card = page.locator(`[data-file-card="${path}"]`);
+  const box = await centreOf(card.getByRole('checkbox', { name: new RegExp(path) }));
+  await page.mouse.click(box.x, box.y);
+  await expect(card.locator('.collapse-toggle')).toHaveAttribute('aria-expanded', 'false');
+  expect(api.operations).toContain('MarkViewed');
+
+  // The next file's header at the top, where going to a file leaves one.
+  const settled = async () =>
+    (await cardTops(page)).find((entry) => entry.path === next)?.top ??
+    Number.POSITIVE_INFINITY;
+  await expect.poll(settled).toBeLessThanOrEqual(REACHED);
+  expect(await settled()).toBeGreaterThanOrEqual(0);
+
+  // And the rest of the page went with it, so `j` steps on from here.
+  await expect.poll(() => currentFile(page)).toBe(next);
+});
+
+/**
+ * Ticking a file further down the screen does not move the column.
+ *
+ * The other half of GitHub's rule. The reviewer is still reading the file
+ * above, and the ticked card closing up beneath it is the whole of the change.
+ */
+test('marking a file viewed further down the screen leaves the column alone', async ({
+  context,
+  extensionId,
+  api,
+}) => {
+  void api;
+  const page = await context.newPage();
+  await openReview(page, extensionId);
+
+  // Two short files, so the second one's header is on screen below the first.
+  const reading = 'lib/util/clamp.ts';
+  const below = columnAt(COLUMN_ORDER.indexOf(reading) + 1);
+  await goToFile(page, reading);
+  await expect.poll(() => currentFile(page)).toBe(reading);
+  // `CodeView` turns pointer events off on the card headers for 120ms after
+  // any scroll it makes, and going to the file was one.
+  await page.waitForTimeout(200);
+
+  const view = page.locator(VIEW);
+  const height = (await view.boundingBox())?.height ?? 0;
+  const topOf = async (path: string) =>
+    (await cardTops(page)).find((entry) => entry.path === path)?.top ??
+    Number.POSITIVE_INFINITY;
+  const lower = await topOf(below);
+  expect(lower).toBeGreaterThan(REACHED);
+  expect(lower).toBeLessThan(height - 60);
+
+  const scrolled = await view.evaluate((node) => node.scrollTop);
+  const held = await topOf(reading);
+
+  const card = page.locator(`[data-file-card="${below}"]`);
+  const box = await centreOf(card.getByRole('checkbox', { name: new RegExp(below) }));
+  await page.mouse.click(box.x, box.y);
+  await expect(card.locator('.collapse-toggle')).toHaveAttribute('aria-expanded', 'false');
+
+  // Long enough for a journey to have started and finished, had one been asked.
+  await page.waitForTimeout(500);
+  expect(Math.abs((await view.evaluate((node) => node.scrollTop)) - scrolled)).toBeLessThan(1);
+  expect(Math.abs((await topOf(reading)) - held)).toBeLessThan(1);
+  expect(await currentFile(page)).toBe(reading);
+});
+
+/**
  * Markdown, rendered and marked, in a browser that will actually run things.
  *
  * The unit tests for this live in jsdom, and jsdom cannot answer the question

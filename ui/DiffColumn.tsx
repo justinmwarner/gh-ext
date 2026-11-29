@@ -81,6 +81,7 @@ import {
   AT_REST,
   type CardTop,
   type CurrentFile,
+  afterMarkedViewed,
   shouldScrollDiff,
   topmostFile,
 } from './currentFile';
@@ -473,6 +474,7 @@ const NO_POSTING: readonly PostingComment[] = [];
 
 /** Nothing hidden, shared so a column with no filters builds no set per render. */
 const NO_HIDDEN: ReadonlySet<string> = new Set();
+const NO_PATHS: readonly string[] = [];
 
 /**
  * The two questions only the renderer can answer about a hydrated diff.
@@ -786,6 +788,8 @@ export function DiffColumn({
    * out of the way.
    */
   const lastViewed = useRef(viewedNow);
+  /** The files ticked viewed in this render, for the scroll that follows. */
+  let ticked: readonly string[] = NO_PATHS;
   if (lastViewed.current !== viewedNow) {
     const previous = lastViewed.current;
     lastViewed.current = viewedNow;
@@ -800,6 +804,7 @@ export function DiffColumn({
         return next;
       });
     }
+    ticked = moved.filter((path) => viewedNow.get(path) === 'VIEWED');
   }
 
   /**
@@ -1296,6 +1301,42 @@ export function DiffColumn({
     }
     return tops;
   }, []);
+
+  /**
+   * Marking the file being read viewed goes on to the next file.
+   *
+   * GitHub's behaviour, and {@link afterMarkedViewed} has the rule. Until this,
+   * a tick folded the card and left the scroll to `CodeView`, which holds the
+   * next card still: the next file stayed wherever it had been on screen,
+   * often well down it, with the end of the file before filling the space
+   * above. Where a reviewer ended up depended on how far into the file they
+   * had been, which is why it felt random.
+   *
+   * Measured here, during render, because this is the last moment the column
+   * is still laid out the way it was when the box was ticked. The fold is
+   * committed with this render, and by any effect the folded card has already
+   * moved and the question has a different answer. A tick reaches the column
+   * from the card's box, a tree row, a whole folder and `v`, and every one of
+   * them arrives here as a new viewed map, so asking here covers them all.
+   *
+   * Only for a file that actually folded. One with a comment still posting is
+   * kept open, so its failure has somewhere to be said, and scrolling past it
+   * would hide that failure just as surely as folding it. The scroll itself is
+   * a {@link returnToCard}, which tells the shell too, so the tree and `j`
+   * move on with the column rather than staying on the file just ticked.
+   */
+  if (ticked.length > 0) {
+    const folded = new Set(ticked.filter((path) => collapsed.has(path)));
+    const next =
+      folded.size === 0
+        ? null
+        : afterMarkedViewed(
+            cardTops(),
+            visibleFiles.map((file) => file.path),
+            folded,
+          );
+    if (next !== null) returnToCard(next);
+  }
 
   /**
    * Fold or unfold one card, whatever it was doing before.
@@ -2251,19 +2292,38 @@ export function DiffColumn({
    * and gives up after {@link REACH_FRAMES} rather than fighting a reviewer
    * who has started scrolling themselves.
    *
-   * The feedback loop in `currentFile.ts` is left alone on purpose. This scroll
-   * makes `handleScroll` report the pressed file with origin `scroll`, the tree
-   * selects it, and nothing scrolls back: that is the loop working, and it is
-   * how the tree stays in step with a column that moved without it.
+   * The feedback loop in `currentFile.ts` is left alone on purpose. The column
+   * reports the card it is going to with origin `scroll`, the tree selects it,
+   * and nothing scrolls back: that is the loop working, and it is how the tree
+   * stays in step with a column that moved without it.
+   *
+   * A tick on the file being read comes through here too, and is the one
+   * caller that goes somewhere else: it returns the column to the *next* card
+   * rather than the pressed one. See the tick, above {@link toggleCollapsed}.
    */
   const returnPath = returnTo?.path ?? null;
   const returnToken = returnTo?.token ?? 0;
+  const tellScrolled = useRef(onScrollTo);
+  tellScrolled.current = onScrollTo;
   useEffect(() => {
     if (returnPath === null) return;
+    // Said out loud, because the journey will not say it. `reach` mutes
+    // `handleScroll` for as long as it runs and then takes wherever it landed
+    // as already reported, so a card brought to the top this way was never
+    // reported at all: the tree stayed on the file before. A mode switched on
+    // a card further down hit that quietly. A tick on the file being read
+    // goes on to the *next* file every time, and the tree and `j` have to
+    // move with it. Said before the journey rather than after, the way
+    // `landOn` publishes its destination, and with origin `scroll`, so the
+    // shell selects it in the tree without sending the column anywhere.
+    tellScrolled.current(returnPath);
     // `returnToken` is named but unread: a second press on the same card is
-    // the same path, and re-running is the whole point of the token.
-    return reach(returnPath);
-  }, [returnPath, returnToken, reach]);
+    // the same path, and re-running is the whole point of the token. On
+    // arrival the section counter is read again, because the scrolls the
+    // journey made were muted and the counter would otherwise go on naming a
+    // section of the file it left.
+    return reach(returnPath, readCursorSoon);
+  }, [returnPath, returnToken, reach, readCursorSoon]);
 
   /**
    * The second half of a jump from the Overview.
