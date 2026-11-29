@@ -204,7 +204,13 @@ export function chromeKeyValueStore(name: StorageAreaName = 'local'): KeyValueSt
       await store.remove(key);
     },
     async keys() {
-      // `get(null)` returns the whole area. There is no key-listing API.
+      // `getKeys` where the browser has it (Chrome 130). `get(null)` answers
+      // the same question by copying every value in the area into this
+      // context — in `session` that is every cached diff and file, megabytes
+      // of them, read only to be thrown away — and it is what every sweep and
+      // every bulk-cache start-up ask.
+      const listing = store as { getKeys?: () => Promise<string[]> };
+      if (typeof listing.getKeys === 'function') return listing.getKeys();
       return Object.keys(await store.get(null));
     },
   };

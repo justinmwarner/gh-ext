@@ -606,8 +606,9 @@ test('a file can be ticked off from the tree, and the card agrees', async ({
 });
 
 test('a folder ticks off every file beneath it', async ({ context, extensionId, api }) => {
-  // The reason for owning the tree. `markFileAsViewed` has no bulk form, so
-  // this is one mutation per file — what it must not be is one request storm.
+  // The reason for owning the tree. `markFileAsViewed` has no bulk form, but
+  // one document can name it once per file — so a folder is one request, not
+  // one per file.
   const page = await context.newPage();
   await openReview(page, extensionId);
 
@@ -624,7 +625,12 @@ test('a folder ticks off every file beneath it', async ({ context, extensionId, 
       'checked',
     );
   }
-  expect(api.operations.filter((op) => op === 'MarkViewed').length).toBeGreaterThan(2);
+  expect(api.operations.filter((op) => op === 'MarkViewedBatch')).toHaveLength(1);
+  expect(api.operations).not.toContain('MarkViewed');
+  const sent = api.variables[api.operations.indexOf('MarkViewedBatch')] ?? {};
+  expect(Object.values(sent)).toEqual(
+    expect.arrayContaining(['src/app.ts', 'src/beta.ts', 'src/gamma.ts']),
+  );
 });
 
 test('the keyboard can tick a file off without leaving the tree', async ({

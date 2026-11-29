@@ -141,20 +141,53 @@ describe('ticking a file off from the tree', () => {
     expect(box(container, 'src/app.ts')?.getAttribute('data-check')).toBe('unchecked');
   });
 
-  it('marks every file in a folder from the folder’s own box', async () => {
-    // The whole point of a folder checkbox, and it is one mutation per file:
-    // `markFileAsViewed` has no bulk form.
-    (request as unknown as Mock).mockResolvedValue({ ok: true, data: { data: {} } });
+  it('marks every file in a folder from the folder’s own box, in one request', async () => {
+    // The whole point of a folder checkbox. `markFileAsViewed` has no bulk
+    // form, but one document can carry it once per file, so a folder is one
+    // message to the worker rather than one per file.
+    (request as unknown as Mock).mockResolvedValue({ ok: true, data: { failed: [] } });
     const { container } = mount({
       extraFiles: [fileFixture({ path: 'src/beta.ts' })],
     });
 
     await userEvent.click(box(container, 'src/') as Element);
 
-    const paths = (request as unknown as Mock).mock.calls.map(
-      (call) => call[0]?.variables?.path,
-    );
-    expect(paths).toContain('src/app.ts');
-    expect(paths).toContain('src/beta.ts');
+    const calls = (request as unknown as Mock).mock.calls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[0]).toMatchObject({ kind: 'set-viewed', viewed: true });
+    expect(calls[0]?.[0]?.paths).toEqual(expect.arrayContaining(['src/app.ts', 'src/beta.ts']));
+    expect(box(container, 'src/beta.ts')?.getAttribute('data-check')).toBe('checked');
+  });
+
+  it('puts back only the files GitHub refused', async () => {
+    // Each file in the document lands or is refused on its own. Unticking the
+    // ones that landed would show a file unread that GitHub has marked read.
+    (request as unknown as Mock).mockResolvedValue({
+      ok: true,
+      data: { failed: [{ path: 'src/beta.ts', message: 'Could not resolve to a path.' }] },
+    });
+    const { container } = mount({
+      extraFiles: [fileFixture({ path: 'src/beta.ts' })],
+    });
+
+    await userEvent.click(box(container, 'src/') as Element);
+
+    expect(box(container, 'src/app.ts')?.getAttribute('data-check')).toBe('checked');
+    expect(box(container, 'src/beta.ts')?.getAttribute('data-check')).toBe('unchecked');
+  });
+
+  it('puts every file back when the request fails outright', async () => {
+    (request as unknown as Mock).mockResolvedValue({
+      ok: false,
+      error: { kind: 'unknown', message: 'offline', resetAt: null },
+    });
+    const { container } = mount({
+      extraFiles: [fileFixture({ path: 'src/beta.ts' })],
+    });
+
+    await userEvent.click(box(container, 'src/') as Element);
+
+    expect(box(container, 'src/app.ts')?.getAttribute('data-check')).toBe('unchecked');
+    expect(box(container, 'src/beta.ts')?.getAttribute('data-check')).toBe('unchecked');
   });
 });

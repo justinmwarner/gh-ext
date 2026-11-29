@@ -16,6 +16,7 @@
  */
 
 import { browser } from 'wxt/browser';
+import { BulkCache } from '@/lib/bulk-cache';
 import { logWarn, recentWarnings } from '@/lib/log';
 import { followLoggingSetting } from '@/lib/settings-store';
 import { defineBackground } from 'wxt/utils/define-background';
@@ -54,6 +55,7 @@ import {
 } from '@/lib/github/queries';
 import { type ViewerTeams, readViewerTeams } from '@/lib/github/teams';
 import type { DeniedField } from '@/lib/github/graphql-errors';
+import { readViewedBatch, viewedBatches } from '@/lib/github/viewed-batch';
 import { NO_PROBE, type Probe, diagnose, statedDiagnosis } from '@/lib/github/diagnosis';
 import { evidenceOf, worthProbing } from '@/lib/github/evidence';
 import { parseUnifiedDiff } from '@/lib/github/diff';
@@ -75,6 +77,7 @@ import {
   type Message,
   type MessageKind,
   type MutationResult,
+  type ViewedBatchResult,
   type OpenReviewAck,
   type PrPayload,
   type PrRef,
@@ -105,6 +108,24 @@ interface SenderTab {
 const VIEWER_QUERY = 'query { viewer { login } }';
 
 /**
+ * Where one file at one commit is kept between visits.
+ *
+ * The repository is in the key although a commit names its tree on its own:
+ * a fork shares commits with its parent, and a token may be able to read one
+ * and not the other. Text and bytes are kept apart for the reason the two
+ * memory caches are.
+ */
+const blobCacheKey = (
+  kind: 'text' | 'bytes',
+  pr: PrRef,
+  ref: string,
+  path: string,
+): string => `blob-${kind}:${pr.owner}/${pr.repo}@${ref}:${path}`;
+
+/** The most one image may cost the bulk cache. */
+const MAX_KEPT_BYTES = 1_000_000;
+
+/**
  * The two questions asked after a failure that might be about access.
  *
  * Deliberately the smallest query that separates the causes: `viewer` proves
@@ -132,7 +153,20 @@ export default defineBackground({
     // `session` rather than `local`: the cache is disposable, is cleared when
     // the browser closes, and is never written to disk.
     const cacheStore = chromeKeyValueStore('session');
-    const cache = new PrCache(cacheStore);
+
+    /**
+     * The diffs and file contents, compressed, in a fixed share of the area.
+     *
+     * Six tenths, so the small slots, the review-tab registry and the vault's
+     * decrypted token always have room beside it — a session area filled by
+     * one large pull request used to refuse every write after it, including
+     * the ones that make the next visit fast. The quota is read rather than
+     * assumed where the browser reports one.
+     */
+    const sessionQuota =
+      (browser.storage.session as { QUOTA_BYTES?: number }).QUOTA_BYTES ?? 10_485_760;
+    const bulk = new BulkCache(cacheStore, { budgetBytes: Math.floor(sessionQuota * 0.6) });
+    const cache = new PrCache(cacheStore, { bulk });
 
     /**
      * In-flight assemblies, so a prefetch and the `get-pr` that follows it
@@ -385,29 +419,83 @@ export default defineBackground({
       }
     }
 
+    /**
+     * Drop what a mutation just made wrong.
+     *
+     * The reviewer's own action invalidated the cached copy. Waiting out the
+     * TTL would show them a stale version of what they just changed.
+     */
+    async function forgetMutated(pr: PrRef): Promise<void> {
+      // Bumped before the removals, so an assembly that is already running
+      // knows its data predates this mutation and declines to write it back.
+      generations.bump(prKey(pr));
+      const headSha = await readHeadSha(cacheStore, pr);
+      if (headSha !== null) {
+        const ref: PrCacheRef = { ...pr, headSha };
+        cacheWrite(() => cache.invalidate('threads', ref));
+        cacheWrite(() => cache.invalidate('checks', ref));
+        cacheWrite(() => cache.invalidate('pr', ref));
+      }
+    }
+
     async function mutate(
       document: string,
       variables: Record<string, JsonValue>,
       pr: PrRef | undefined,
     ): Promise<MutationResult> {
       const data = await client.graphql<JsonValue>(document, variables);
+      if (pr) await forgetMutated(pr);
+      return { data };
+    }
 
-      // The reviewer's own action just invalidated the cached copy. Waiting out
-      // the TTL would show them a stale version of what they just changed.
-      if (pr) {
-        // Bumped before the removals, so an assembly that is already running
-        // knows its data predates this mutation and declines to write it back.
-        generations.bump(prKey(pr));
-        const headSha = await readHeadSha(cacheStore, pr);
-        if (headSha !== null) {
-          const ref: PrCacheRef = { ...pr, headSha };
-          cacheWrite(() => cache.invalidate('threads', ref));
-          cacheWrite(() => cache.invalidate('checks', ref));
-          cacheWrite(() => cache.invalidate('pr', ref));
+    /**
+     * Mark many files viewed, or unmark them, in as few requests as GitHub allows.
+     *
+     * Fifty files to a document (`lib/github/viewed-batch.ts` says why), and
+     * the documents one after another rather than together: each is already
+     * fifty writes, and the point is to stop being a burst.
+     *
+     * A failure before anything has landed is thrown, so the page is told what
+     * kind it was — a rejected token has to reach the notice that says so, and
+     * a list of fifty identical per-file sentences would hide it. A failure
+     * after some batches landed cannot be thrown without un-telling the page
+     * about those, so it becomes the reason for every file not yet sent.
+     */
+    async function setViewed(
+      pr: PrRef,
+      pullRequestId: string,
+      paths: readonly string[],
+      viewed: boolean,
+    ): Promise<ViewedBatchResult> {
+      const batches = viewedBatches(pullRequestId, paths, viewed);
+      const failed: ViewedBatchResult['failed'] = [];
+      let landed = 0;
+
+      try {
+        for (const [index, batch] of batches.entries()) {
+          let denied: DeniedField[] = [];
+          let data: unknown;
+          try {
+            data = await client.graphql<unknown>(batch.document, batch.variables, (refused) => {
+              denied = refused;
+            });
+          } catch (error) {
+            if (landed === 0 && failed.length === 0) throw error;
+            const reason = error instanceof Error ? error.message : String(error);
+            for (const rest of batches.slice(index)) {
+              for (const path of rest.paths) failed.push({ path, message: reason });
+            }
+            break;
+          }
+          const outcome = readViewedBatch(batch, data, denied);
+          landed += outcome.done.length;
+          failed.push(...outcome.failed);
         }
+      } finally {
+        if (landed > 0) await forgetMutated(pr);
       }
 
-      return { data };
+      return { failed };
     }
 
     /**
@@ -451,13 +539,16 @@ export default defineBackground({
     /**
      * Blobs already read, in memory for as long as this worker lives.
      *
-     * In memory rather than in `storage.session` on purpose: a file's whole
-     * contents are far larger than anything else this extension caches, two of
-     * them are read per expanded file, and losing them on a worker restart
-     * costs one request the reviewer already waited for once.
+     * The first of two tiers. This one is instant and dies with the worker,
+     * thirty seconds after the reviewer stops scrolling; behind it `bulk`
+     * keeps the same blobs compressed in `storage.session`, inside its budget,
+     * so a review reopened on the same commit does not read a file twice. It
+     * used to be this tier alone, on the reasoning that a lost blob costs one
+     * request — which it does, once per file per visit, and that is the
+     * reopening cost this was meant to remove.
      *
      * A blob at a commit cannot change, so there is no TTL and no invalidation
-     * — only the budget in `BlobCache`.
+     * — only the budgets in `BlobCache` and `BulkCache`.
      */
     const blobs = new BlobCache();
 
@@ -494,9 +585,15 @@ export default defineBackground({
       inflight.clear();
       blobs.clear();
       imageBytes.clear();
-      void forgetCachedReads(cacheStore).catch((error: unknown) => {
-        logWarn('could not clear the cache', error);
-      });
+      // Before the sweep, so a blob still being compressed under the old
+      // token is not written after it; and again once it is done, so the
+      // index is read back from the area the sweep left.
+      bulk.reset();
+      void forgetCachedReads(cacheStore)
+        .then(() => bulk.reset())
+        .catch((error: unknown) => {
+          logWarn('could not clear the cache', error);
+        });
     });
 
     /**
@@ -518,6 +615,16 @@ export default defineBackground({
       const cached = blobs.get(ref, path);
       if (cached !== undefined) return cached;
 
+      // Second, the copy that outlives this worker. The memory tier above
+      // dies with it, thirty seconds after the reviewer stops scrolling, and a
+      // review reopened on the same commit should not read the same file twice.
+      const key = blobCacheKey('text', pr, ref, path);
+      const kept = await bulk.get<BlobResult>(key);
+      if (kept.hit) {
+        blobs.set(ref, path, kept.value);
+        return kept.value;
+      }
+
       const result = await fetchBlob(authorizedFetch, {
         owner: pr.owner,
         repo: pr.repo,
@@ -525,6 +632,7 @@ export default defineBackground({
         ref,
       });
       blobs.set(ref, path, result);
+      void bulk.set(key, result);
       return result;
     }
 
@@ -551,6 +659,13 @@ export default defineBackground({
       const cached = imageBytes.get(ref, path);
       if (cached !== undefined) return cached;
 
+      const key = blobCacheKey('bytes', pr, ref, path);
+      const kept = await bulk.get<BinaryBlobResult>(key);
+      if (kept.hit) {
+        imageBytes.set(ref, path, kept.value);
+        return kept.value;
+      }
+
       const result = await fetchBinaryBlob(authorizedFetch, {
         owner: pr.owner,
         repo: pr.repo,
@@ -558,6 +673,10 @@ export default defineBackground({
         ref,
       });
       imageBytes.set(ref, path, result);
+      // Kept only while small. An image is already compressed, so it costs
+      // the budget its full size, and one screenshot should not push a whole
+      // diff out to make room.
+      void bulk.set(key, result, MAX_KEPT_BYTES);
       return result;
     }
 
@@ -831,6 +950,10 @@ export default defineBackground({
           case 'mutate':
             return ok<'mutate'>(
               await mutate(message.document, message.variables, message.pr),
+            );
+          case 'set-viewed':
+            return ok<'set-viewed'>(
+              await setViewed(message.pr, message.pullRequestId, message.paths, message.viewed),
             );
           case 'compare-diff':
             return ok<'compare-diff'>(

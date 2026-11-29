@@ -112,6 +112,61 @@ export interface ApiLog {
    * that has none — which is most of them, and is a 404 rather than an error.
    */
   gitAttributes: string | null;
+  /**
+   * Replace the fixture's nineteen files with a generated pull request this
+   * size, served the way GitHub serves one that size.
+   *
+   * `files-api` is the case the unified diff refuses — past 300 files or
+   * 20,000 lines GitHub answers 406 — and the files endpoint takes over,
+   * paged at a hundred with a `Link` header, its patches bare hunks with no
+   * `diff --git` above them. That is the shape the real endpoint sends and
+   * the one the fixture's hand-written files never had. Set it before
+   * opening the page.
+   */
+  largePr: { files: number; diff: 'unified' | 'files-api' } | null;
+}
+
+/** The generated pull request's paths: eight folders, so the tree has some shape. */
+export const largePath = (index: number): string =>
+  `pkg/mod${index % 8}/file${String(index).padStart(4, '0')}.ts`;
+
+/** The paths of a generated pull request, in the order its diff sends them. */
+export const largePaths = (count: number): string[] =>
+  Array.from({ length: count }, (_, index) => largePath(index)).sort();
+
+/** One hunk per file, as the files endpoint sends it: no header at all. */
+const largeHunk = (path: string): string =>
+  ['@@ -1,3 +1,3 @@', ` first line of ${path}`, `-old line of ${path}`, `+new line of ${path}`, ` last line of ${path}`].join(
+    '\n',
+  );
+
+const largeUnifiedDiff = (count: number): string =>
+  largePaths(count)
+    .map((path) =>
+      [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, largeHunk(path)].join('\n'),
+    )
+    .join('\n');
+
+const largeFileRow = (path: string, log: ApiLog) => ({
+  path,
+  additions: 1,
+  deletions: 1,
+  changeType: 'MODIFIED',
+  viewerViewedState: log.viewedPaths.has(path) ? 'VIEWED' : 'UNVIEWED',
+});
+
+/** One page of the GraphQL files connection, cursors being plain offsets. */
+function largeFilesPage(count: number, after: unknown, log: ApiLog) {
+  const start = typeof after === 'string' ? Number(after) : 0;
+  const nodes = largePaths(count)
+    .slice(start, start + 100)
+    .map((path) => largeFileRow(path, log));
+  const end = start + nodes.length;
+  return {
+    totalCount: count,
+    pageInfo: { hasNextPage: end < count, endCursor: String(end) },
+    nodes,
+  };
 }
 
 const json = (route: Route, body: unknown) =>
@@ -150,6 +205,20 @@ const REPOSITORY_REFUSED = {
   ],
 };
 
+const EMPTY_PAGES = {
+  data: {
+    repository: {
+      pullRequest: {
+        files: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+        reviewThreads: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [],
+        },
+      },
+    },
+  },
+};
+
 function graphqlReply(
   operation: string,
   variables: Record<string, unknown>,
@@ -185,6 +254,24 @@ function graphqlReply(
       };
 
     case 'PullRequestReview': {
+      if (log.largePr !== null) {
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                ...PULL_REQUEST_NODE,
+                repository: { viewerPermission: log.viewerPermission },
+                files: largeFilesPage(log.largePr.files, null, log),
+                reviewThreads: {
+                  totalCount: 0,
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [],
+                },
+              },
+            },
+          },
+        };
+      }
       const node = {
         ...PULL_REQUEST_NODE,
         repository: { viewerPermission: log.viewerPermission },
@@ -261,22 +348,21 @@ function graphqlReply(
       };
 
     case 'PullRequestFilesPage':
+      if (log.largePr !== null) {
+        return {
+          data: {
+            repository: {
+              pullRequest: { files: largeFilesPage(log.largePr.files, variables['after'], log) },
+            },
+          },
+        };
+      }
+      return EMPTY_PAGES;
+
     case 'PullRequestReviewThreadsPage':
       // Neither connection has a second page. Answering emptily rather than
       // erroring keeps a stray follow-up from failing the whole assembly.
-      return {
-        data: {
-          repository: {
-            pullRequest: {
-              files: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
-              reviewThreads: {
-                pageInfo: { hasNextPage: false, endCursor: null },
-                nodes: [],
-              },
-            },
-          },
-        },
-      };
+      return EMPTY_PAGES;
 
     case 'AddThread':
       return {
@@ -363,6 +449,21 @@ function graphqlReply(
       return { data: { [operation]: { pullRequest: { id: PULL_REQUEST_NODE.id } } } };
     }
 
+    case 'MarkViewedBatch':
+    case 'UnmarkViewedBatch': {
+      // One alias per file, `f{i}` for the path in `p{i}` — the shape
+      // `lib/github/viewed-batch.ts` builds. Answered alias by alias, as GitHub
+      // does, so a test can see which files a folder's tick carried.
+      const data: Record<string, unknown> = {};
+      for (let i = 0; typeof variables[`p${i}`] === 'string'; i += 1) {
+        const path = String(variables[`p${i}`]);
+        if (operation === 'MarkViewedBatch') log.viewedPaths.add(path);
+        else log.viewedPaths.delete(path);
+        data[`f${i}`] = { pullRequest: { id: PULL_REQUEST_NODE.id } };
+      }
+      return { data };
+    }
+
     case 'ResolveThread':
     case 'UnresolveThread':
       return { data: { [operation]: { thread: { id: variables['threadId'] } } } };
@@ -392,6 +493,7 @@ export async function routeGitHub(context: BrowserContext): Promise<ApiLog> {
     refuseRepository: false,
     viewerPermission: 'WRITE',
     gitAttributes: GITATTRIBUTES_TEXT,
+    largePr: null,
   };
 
   await context.route('https://api.github.com/**', async (route) => {
@@ -408,6 +510,59 @@ export async function routeGitHub(context: BrowserContext): Promise<ApiLog> {
       log.operations.push(operation);
       log.variables.push(body.variables ?? {});
       await json(route, graphqlReply(operation, body.variables ?? {}, log));
+      return;
+    }
+
+    if (
+      log.largePr !== null &&
+      url.pathname === `/repos/${PR.owner}/${PR.repo}/pulls/${PR.number}`
+    ) {
+      if (log.largePr.diff === 'unified') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/vnd.github.diff',
+          body: largeUnifiedDiff(log.largePr.files),
+        });
+      } else {
+        // GitHub's own words for a diff it will not generate.
+        await route.fulfill({
+          status: 406,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            message:
+              'Sorry, the diff exceeded the maximum number of files (300). Consider ' +
+              "using 'List pull requests files' API or locally cloning the repository instead.",
+            errors: [{ resource: 'PullRequest', field: 'diff', code: 'too_large' }],
+          }),
+        });
+      }
+      return;
+    }
+
+    if (
+      log.largePr !== null &&
+      url.pathname === `/repos/${PR.owner}/${PR.repo}/pulls/${PR.number}/files`
+    ) {
+      const page = Number(url.searchParams.get('page') ?? '1');
+      const paths = largePaths(log.largePr.files);
+      const last = Math.ceil(paths.length / 100);
+      const rows = paths.slice((page - 1) * 100, page * 100).map((filename) => ({
+        filename,
+        status: 'modified',
+        additions: 1,
+        deletions: 1,
+        changes: 2,
+        patch: largeHunk(filename),
+      }));
+      const at = (n: number) =>
+        `<https://api.github.com/repositories/1/pulls/${PR.number}/files?per_page=100&page=${n}>`;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers:
+          page < last ? { link: `${at(page + 1)}; rel="next", ${at(last)}; rel="last"` } : {},
+        body: JSON.stringify(rows),
+      });
       return;
     }
 

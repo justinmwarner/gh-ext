@@ -261,6 +261,15 @@ export interface ReviewSessionValue {
   discardReview(): Promise<boolean>;
   /** `from` is what to restore if GitHub refuses. */
   setViewed(path: string, viewed: boolean, from: FileViewedState): Promise<void>;
+  /**
+   * The same for many files at once — a folder's tick — in as few requests as
+   * GitHub allows. Each entry's `from` is what goes back if that file alone is
+   * refused.
+   */
+  setViewedMany(
+    changes: readonly { path: string; from: FileViewedState }[],
+    viewed: boolean,
+  ): Promise<void>;
   clearFailure(key: string): void;
 }
 
@@ -1556,6 +1565,75 @@ export function ReviewSessionProvider({
     [clearFailure, fail, mutate, prId],
   );
 
+  /**
+   * Mark a set of files viewed, or take the marks back, together.
+   *
+   * One request per fifty files rather than one per file: GitHub has no bulk
+   * form of `markFileAsViewed`, but one document may carry it many times over,
+   * and the worker builds those documents (`lib/github/viewed-batch.ts`).
+   *
+   * Optimistic for the whole set, rolled back file by file. Each alias in the
+   * document lands or is refused on its own, so a refusal of one file puts
+   * back that file's `from` and leaves the others ticked — they are ticked on
+   * GitHub too. A request that failed outright puts every one back.
+   *
+   * A single file goes through `setViewed`, so a card's own box and the
+   * keyboard keep sending the one-file document they always have.
+   */
+  const setViewedMany = useCallback(
+    async (
+      changes: readonly { path: string; from: FileViewedState }[],
+      next: boolean,
+    ): Promise<void> => {
+      const todo = changes.filter((change) => !viewingNow.current.has(change.path));
+      const only = todo[0];
+      if (only === undefined) return;
+      if (todo.length === 1) return setViewed(only.path, next, only.from);
+
+      const paths = todo.map((change) => change.path);
+      for (const path of paths) clearFailure(viewedKey(path));
+      setViewedStates((current) => {
+        const updated = new Map(current);
+        for (const path of paths) updated.set(path, next ? 'VIEWED' : 'UNVIEWED');
+        return updated;
+      });
+      setViewedInFlight((current) => new Set([...current, ...paths]));
+
+      const response = await request(
+        message('set-viewed', { pr: prRef, pullRequestId: prId, paths, viewed: next }),
+      );
+      // The one check `mutate` makes for every other write, made here because
+      // this one does not go through it.
+      if (!response.ok && response.error.kind === 'auth') setTokenRejected(true);
+
+      setViewedInFlight((current) => {
+        const rest = new Set(current);
+        for (const path of paths) rest.delete(path);
+        return rest;
+      });
+
+      const refused: ReadonlyMap<string, string> = response.ok
+        ? new Map(response.data.failed.map((entry) => [entry.path, entry.message]))
+        : new Map(paths.map((path) => [path, response.error.message]));
+      if (refused.size === 0) return;
+
+      setViewedStates((current) => {
+        const restored = new Map(current);
+        for (const change of todo) {
+          if (refused.has(change.path)) restored.set(change.path, change.from);
+        }
+        return restored;
+      });
+      for (const [path, reason] of refused) {
+        fail(
+          viewedKey(path),
+          `${next ? 'Marking' : 'Unmarking'} ${path} as viewed failed: ${reason}`,
+        );
+      }
+    },
+    [clearFailure, fail, prId, prRef, setViewed],
+  );
+
   const byPath = useMemo(() => {
     const map = new Map<string, ReviewThread[]>();
     for (const thread of live) {
@@ -1600,6 +1678,7 @@ export function ReviewSessionProvider({
       submitReview,
       discardReview,
       setViewed,
+      setViewedMany,
       clearFailure,
     }),
     [
@@ -1630,6 +1709,7 @@ export function ReviewSessionProvider({
       submitReview,
       discardReview,
       setViewed,
+      setViewedMany,
       clearFailure,
     ],
   );

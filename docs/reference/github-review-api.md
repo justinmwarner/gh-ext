@@ -470,6 +470,38 @@ pullRequestId: ID!
 path: String!
 ```
 
+**There is no bulk form.** The input is one pull request and one path, and REST
+has no viewed-state endpoint at all. What GraphQL allows instead is aliasing the
+same mutation field many times in one document, each alias with its own
+variables; the server runs a document's mutation fields in series, in the order
+written. `lib/github/viewed-batch.ts` builds those documents for a folder's tick,
+fifty files to a document:
+
+```graphql
+mutation MarkViewedBatch($pullRequestId: ID!, $p0: String!, $p1: String!) {
+  f0: markFileAsViewed(input: { pullRequestId: $pullRequestId, path: $p0 }) {
+    pullRequest { id }
+  }
+  f1: markFileAsViewed(input: { pullRequestId: $pullRequestId, path: $p1 }) {
+    pullRequest { id }
+  }
+}
+```
+
+Each alias succeeds or fails on its own, so the answer is read alias by alias: a
+landed alias carries its payload, a refused one is `null` beside an error whose
+`path` is the alias (`["f1"]`). An alias that is `null` with no error of its own
+is still a failure — the rule from §8 that a null mutation payload has not
+happened applies per alias.
+
+**Not yet probed against the live schema.** The field, its input and its payload
+selection are exactly `MARK_VIEWED`'s, which §7 verified, and aliasing is plain
+GraphQL; but this document has not itself been executed. The cloud session that
+wrote it could not reach `api.github.com/graphql`. Run §7's probe on both
+documents (`viewedBatchDocument(3, true)` and `viewedBatchDocument(3, false)`) and
+record the result here. The expectation is three `NOT_FOUND` errors, with paths
+`f0`, `f1` and `f2`.
+
 ---
 
 ## 5. Fetching the diff
@@ -502,6 +534,28 @@ GET /repos/{owner}/{repo}/pulls/{number}/files?per_page=100
 ```
 
 which caps at 3000 files total and omits `patch` on very large individual files.
+
+Two more things about that endpoint, both of which broke this extension:
+
+- **Its `patch` is bare hunks.** It starts at `@@ -1,3 +1,3 @@`. There is no
+  `diff --git`, no `---`, no `+++`, and no `new file mode` or `rename from`.
+  Pierre's `parsePatchFiles` keys a file on its header and returns *no file at
+  all* for bare hunks, so every card on a pull request large enough to need this
+  endpoint was drawn as a header over nothing. `fallbackPatch` in
+  `lib/github/files-fallback.ts` writes the header back from the same response's
+  `filename`, `previous_filename` and `status`. For a rename it also writes
+  `similarity index`: Pierre types a git patch as a rename from that line alone,
+  and drops `prevName` from anything it has not typed as one, which would send
+  "expand" after the new path at the base commit.
+- **A rename with no changes has no `patch` either**, exactly like a file whose
+  patch was withheld for size. The counts tell them apart: GitHub still counts
+  the lines of a withheld file, and a pure rename has `additions` and
+  `deletions` of zero.
+
+Every page but the last carries `Link: <…&page=N>; rel="last"`, so once the first
+page has arrived the rest can be asked for together. Walking thirty pages one at
+a time was the slowest load this extension had. They go four at a time, because
+thirty concurrent reads is what the secondary rate limit refuses.
 
 ---
 

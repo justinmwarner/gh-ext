@@ -187,6 +187,16 @@ export interface MutationResult {
   data: JsonValue;
 }
 
+/**
+ * What became of a batch of viewed marks, by file.
+ *
+ * Only the failures are listed. A path not named here was marked as asked,
+ * which is the common case and the one the page has already drawn.
+ */
+export interface ViewedBatchResult {
+  failed: { path: string; message: string }[];
+}
+
 export interface TokenValidation {
   login: string;
 }
@@ -250,6 +260,26 @@ export interface ProtocolMap {
       pr?: PrRef;
     };
     response: MutationResult;
+  };
+
+  /**
+   * Review page → worker: mark many files viewed, or unmark them, at once.
+   *
+   * Its own kind rather than `mutate` with a bigger document, because the
+   * answer is not pass or fail: each file lands or is refused on its own, and
+   * `mutate` treats any refusal as the whole request failing. The documents
+   * are built in the worker from `lib/github/viewed-batch.ts`, for the same
+   * reason `mutate` only ever carries a constant — the page never writes
+   * GraphQL.
+   */
+  'set-viewed': {
+    request: {
+      pr: PrRef;
+      pullRequestId: string;
+      paths: string[];
+      viewed: boolean;
+    };
+    response: ViewedBatchResult;
   };
 
   /**
@@ -554,6 +584,7 @@ const MESSAGE_KINDS: Record<MessageKind, true> = {
   'open-review': true,
   'get-pr': true,
   mutate: true,
+  'set-viewed': true,
   'compare-diff': true,
   'get-blob': true,
   'get-blob-bytes': true,
