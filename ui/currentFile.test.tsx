@@ -13,6 +13,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   NO_FILE,
+  afterMarkedViewed,
   fromCommand,
   fromJump,
   fromScroll,
@@ -273,5 +274,75 @@ describe('fromJump', () => {
 
   it('reports the path it was given', () => {
     expect(fromJump(NO_FILE, 'src/app.ts').path).toBe('src/app.ts');
+  });
+});
+
+describe('afterMarkedViewed', () => {
+  const ORDER = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'];
+
+  /** Part-way down `b`, with its header pinned and `c` further down the screen. */
+  const INSIDE_B = [
+    { path: 'src/a.ts', top: -900 },
+    { path: 'src/b.ts', top: -240 },
+    { path: 'src/c.ts', top: 446 },
+  ];
+
+  it('goes on to the next file when the file being read is marked', () => {
+    // GitHub's rule. The reviewer has said they are done with this one.
+    expect(afterMarkedViewed(INSIDE_B, ORDER, new Set(['src/b.ts']))).toBe('src/c.ts');
+  });
+
+  it('goes on from a file whose header is only just at the top', () => {
+    // The ordinary way to arrive on a file is to be sent to it, which leaves
+    // its header resting a gap's height down rather than flush with the top.
+    // That is still the file being read.
+    expect(
+      afterMarkedViewed(
+        [
+          { path: 'src/b.ts', top: 26 },
+          { path: 'src/c.ts', top: 300 },
+        ],
+        ORDER,
+        new Set(['src/b.ts']),
+      ),
+    ).toBe('src/c.ts');
+  });
+
+  it('stays put when the file marked is further down the screen', () => {
+    // Still reading `b`. Ticking `c` on the way past is not a request to move.
+    expect(afterMarkedViewed(INSIDE_B, ORDER, new Set(['src/c.ts']))).toBeNull();
+  });
+
+  it('goes past every file the same tick marked, not onto the next of them', () => {
+    // A folder ticked in the tree marks its files together, and they all fold.
+    expect(
+      afterMarkedViewed(INSIDE_B, ORDER, new Set(['src/b.ts', 'src/c.ts'])),
+    ).toBe('src/d.ts');
+  });
+
+  it('comes back to the last file itself, which has nothing after it', () => {
+    // The same place folding it by hand leaves it: its header at the top.
+    expect(
+      afterMarkedViewed(
+        [
+          { path: 'src/c.ts', top: -900 },
+          { path: 'src/d.ts', top: -120 },
+        ],
+        ORDER,
+        new Set(['src/d.ts']),
+      ),
+    ).toBe('src/d.ts');
+  });
+
+  it('follows the order it is given, not the order of the paths', () => {
+    // Most changed first, or a type read last, puts files out of folder order,
+    // and "next" is the next one down the column as it is drawn.
+    expect(
+      afterMarkedViewed(INSIDE_B, ['src/d.ts', 'src/b.ts', 'src/a.ts'], new Set(['src/b.ts'])),
+    ).toBe('src/a.ts');
+  });
+
+  it('stays put when nothing is mounted to say where the reviewer is', () => {
+    expect(afterMarkedViewed([], ORDER, new Set(['src/b.ts']))).toBeNull();
   });
 });

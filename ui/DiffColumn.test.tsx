@@ -2690,6 +2690,133 @@ describe('DiffColumn, returning to the card that was pressed', () => {
   });
 });
 
+describe('DiffColumn, marking the file being read viewed', () => {
+  // The rule itself is `afterMarkedViewed`, tested against numbers in
+  // `ui/currentFile.test.tsx`. What is pinned here is the wiring: that a tick
+  // measures where the reviewer was, asks the viewer for the right card, and
+  // tells the shell. Where the column then actually lands is layout, and
+  // `e2e/review.spec.ts` asks that of a real browser.
+  const spyOnScrollTo = () => vi.spyOn(CodeViewCore.prototype, 'scrollTo');
+  let scrolls: ReturnType<typeof spyOnScrollTo>;
+  let rects: ReturnType<typeof vi.spyOn> | null = null;
+
+  beforeEach(() => {
+    scrolls = spyOnScrollTo();
+  });
+
+  afterEach(() => {
+    scrolls.mockRestore();
+    rects?.mockRestore();
+    rects = null;
+  });
+
+  const asked = (): string[] =>
+    scrolls.mock.calls.flatMap(([target]) =>
+      target.type === 'item' && target.align === 'start' ? [target.id] : [],
+    );
+
+  /**
+   * Put each card's header somewhere, for `topmostFile` to find.
+   *
+   * jsdom lays nothing out and every rect is zero, which makes the last card
+   * registered the one "at the top" — a consistent absence of a position, as
+   * the note on the skip test above says, but not one a test about *which*
+   * card was being read can be written against. Everything that is not a card
+   * header keeps jsdom's zero, the scrollport included, so its top is the
+   * origin these are measured from.
+   */
+  const place = (tops: Record<string, number>) => {
+    const real = Element.prototype.getBoundingClientRect;
+    rects = vi
+      .spyOn(Element.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: Element) {
+        const path = this.getAttribute('data-file-card');
+        const top = path === null ? undefined : tops[path];
+        if (top === undefined) return real.call(this);
+        return { top, bottom: top + 38, height: 38, left: 0, right: 800, width: 800 } as DOMRect;
+      });
+  };
+
+  const tick = async (path: string) => {
+    await act(async () => {
+      fireEvent.click(within(card(path)).getByRole('checkbox'));
+    });
+  };
+
+  it('goes on to the next file, and says so', async () => {
+    const { onScrollTo } = mount([
+      file({ path: 'src/a.ts' }),
+      file({ path: 'src/b.ts' }),
+      file({ path: 'src/c.ts' }),
+    ]);
+    await untilDrawn('src/a.ts');
+    // Part-way down `a`, with its header pinned and `b` further down.
+    place({ 'src/a.ts': -240, 'src/b.ts': 446, 'src/c.ts': 900 });
+
+    await tick('src/a.ts');
+
+    expect(within(card('src/a.ts')).getByRole('button', { name: /expand/i })).toBeTruthy();
+    expect(asked()).toContain('src/b.ts');
+    expect(asked()).not.toContain('src/a.ts');
+    // The tree and `j` go with it. The journey mutes the column's own reports,
+    // so without this the tree stayed on the file just ticked.
+    expect(onScrollTo).toHaveBeenCalledWith('src/b.ts');
+  });
+
+  it('leaves the column where it is when the file ticked is further down', async () => {
+    // Still reading `a`. GitHub does not move for this and neither does this.
+    const { onScrollTo } = mount([
+      file({ path: 'src/a.ts' }),
+      file({ path: 'src/b.ts' }),
+      file({ path: 'src/c.ts' }),
+    ]);
+    await untilDrawn('src/b.ts');
+    place({ 'src/a.ts': -240, 'src/b.ts': 446, 'src/c.ts': 900 });
+
+    await tick('src/b.ts');
+
+    expect(within(card('src/b.ts')).getByRole('button', { name: /expand/i })).toBeTruthy();
+    expect(asked()).toEqual([]);
+    expect(onScrollTo).not.toHaveBeenCalled();
+  });
+
+  it('leaves the column where it is when the mark is taken back', async () => {
+    mount([
+      file({ path: 'src/a.ts', viewedState: 'VIEWED' }),
+      file({ path: 'src/b.ts' }),
+    ]);
+    await untilDrawn('src/b.ts');
+    place({ 'src/a.ts': 26, 'src/b.ts': 90 });
+
+    await tick('src/a.ts');
+
+    expect(within(card('src/a.ts')).getByRole('button', { name: /collapse/i })).toBeTruthy();
+    expect(asked()).toEqual([]);
+  });
+
+  it('stays on a file that a comment still posting keeps open', async () => {
+    // The card does not fold, so that a failure has somewhere to be said, and
+    // scrolling past it would hide that failure just as well as folding would.
+    requestMock.mockReturnValue(new Promise(() => {}));
+    mount(
+      [file({ path: 'src/app.ts', patch: gappedPatch('src/app.ts') }), file({ path: 'src/b.ts' })],
+      {},
+      [],
+      <Poster line={2} />,
+    );
+    await untilDrawn('src/app.ts');
+    place({ 'src/app.ts': -240, 'src/b.ts': 446 });
+
+    act(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'post off-hunk' }));
+    });
+    await tick('src/app.ts');
+
+    expect(within(card('src/app.ts')).getByRole('button', { name: /collapse/i })).toBeTruthy();
+    expect(asked()).toEqual([]);
+  });
+});
+
 describe('finding the changed sections', () => {
   /** What one file's header says about its sections, or null when it says nothing. */
   const counter = (path: string): string | null =>
