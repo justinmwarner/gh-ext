@@ -314,4 +314,11 @@ and in [the privacy policy](store/PRIVACY.md).
   which addresses are yours. A CODEOWNERS file over a megabyte is not read at
   all — GitHub's own limit is three — and the filter says so rather than
   guessing.
+- Reopening a review on a commit already read serves the diff, and any file
+  contents already opened, from the browser session's cache; the threads,
+  viewed states and checks are read again, because those change. The cache is
+  `storage.session`, so it does not survive closing the browser, and it holds
+  about six megabytes of compressed diffs and files, oldest-used out first. A
+  pull request whose diff will not fit in that on its own compressed (a few
+  thousand files) is read from GitHub on every visit.
 - github.com only. GitHub Enterprise is a base-URL abstraction away.

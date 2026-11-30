@@ -122,6 +122,24 @@ ours" is the wrong instinct here.
   purpose: it is a quarter of a megabyte, and `ui/useFileIcons.ts` says why it
   must not be on the first paint.
 
+- **Both diff paths hand the page the same patch shape.** Past GitHub's limit
+  (300 files or 20,000 lines) the unified diff is a 406 and the files endpoint
+  takes over, and its patches are bare hunks. `fallbackPatch` writes the
+  `diff --git` header back; without it Pierre parses every file to nothing and
+  each card is a header over an empty body. Hand-written fixtures always had the
+  header, which is how that went unnoticed: generate fallback fixtures in the
+  endpoint's real shape (`e2e/large.spec.ts` does).
+- **Large cached values go through `lib/bulk-cache.ts`.** `storage.session` is
+  ten megabytes for the whole area, shared with the vault's decrypted token.
+  Diffs and blobs go in compressed, inside a budget, least recently used out
+  first; a write straight into the area at full size is how one big pull request
+  used to fill it and turn every later cache write into a refusal. Anything that
+  wipes the area from outside (`forgetCachedReads`) has to `reset()` the bulk
+  cache too, or it goes on believing in entries that are gone.
+- **A folder's tick is one request per fifty files.** `markFileAsViewed` has no
+  bulk form, so `lib/github/viewed-batch.ts` aliases it in one document, and the
+  answer is read alias by alias: one refused file is rolled back alone. Route new
+  multi-file viewed changes through `setViewedMany`, not a loop over `setViewed`.
 - **`lib/` is pure.** No DOM, no `chrome.*`, no network. Two documented
   adapters are excepted: `token-provider.ts` and `settings-store.ts`. This
   boundary is why most of the logic tests in milliseconds under Node.

@@ -9,6 +9,7 @@
  * module-scope state dies with the worker after ~30s idle.
  */
 
+import type { BulkCache } from './bulk-cache';
 import type { PrRef } from './messages';
 import type { KeyValueStore } from './review/drafts';
 
@@ -123,11 +124,24 @@ export interface PrCacheOptions {
   ttlMs?: number;
   /** Injected for tests. Defaults to `Date.now`. */
   now?: () => number;
+  /**
+   * Where the immutable slots go, compressed and under a budget.
+   *
+   * A diff is by far the largest thing cached per pull request, and the one
+   * that matters most on a return visit — it is what reopening a review on
+   * the same commit should never fetch again. Written at full size into the
+   * shared area, a large one did not fit, or filled the area until every
+   * other write was refused. See `lib/bulk-cache.ts`.
+   *
+   * Optional so the expiry rules stay testable over a bare store.
+   */
+  bulk?: BulkCache;
 }
 
 export class PrCache {
   private readonly ttlMs: number;
   private readonly now: () => number;
+  private readonly bulk: BulkCache | undefined;
 
   constructor(
     private readonly store: KeyValueStore,
@@ -135,6 +149,7 @@ export class PrCache {
   ) {
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     this.now = options.now ?? Date.now;
+    this.bulk = options.bulk;
   }
 
   /**
@@ -147,6 +162,8 @@ export class PrCache {
    */
   async get<T>(slot: CacheSlot, ref: PrCacheRef): Promise<CacheLookup<T>> {
     const key = storeKey(slot, ref);
+    if (IMMUTABLE[slot] && this.bulk !== undefined) return this.bulk.get<T>(key);
+
     const raw = await this.store.get(key);
     if (raw === null) return MISS;
 
@@ -195,16 +212,26 @@ export class PrCache {
    */
   async forgetOtherCommits(pr: PrRef, headSha: string): Promise<void> {
     const prefixes = SLOTS.map((slot) => `${slot}:${pr.owner}/${pr.repo}/${pr.number}@`);
-    const keys = await this.store.keys();
-    const stale = keys.filter((key) => {
+    const isStale = (key: string): boolean => {
       const prefix = prefixes.find((candidate) => key.startsWith(candidate));
       return prefix !== undefined && key.slice(prefix.length) !== headSha;
-    });
+    };
+    const keys = await this.store.keys();
+    const stale = keys.filter(isStale);
     // All of them attempted: a half-swept cache is still growing.
-    await Promise.allSettled(stale.map((key) => this.store.remove(key)));
+    await Promise.allSettled([
+      ...stale.map((key) => this.store.remove(key)),
+      // The bulk cache would evict these in time, but only by pushing out
+      // something somebody might still read. Nothing reads these again.
+      ...(this.bulk === undefined ? [] : [this.bulk.removeWhere(isStale)]),
+    ]);
   }
 
   async set<T>(slot: CacheSlot, ref: PrCacheRef, value: T): Promise<void> {
+    if (IMMUTABLE[slot] && this.bulk !== undefined) {
+      await this.bulk.set(storeKey(slot, ref), value);
+      return;
+    }
     const entry: Entry = {
       v: value,
       expiresAt: IMMUTABLE[slot] ? null : this.now() + this.ttlMs,
@@ -214,6 +241,7 @@ export class PrCache {
 
   /** Drop one slot — used after a mutation makes the cached copy wrong. */
   invalidate(slot: CacheSlot, ref: PrCacheRef): Promise<void> {
+    if (IMMUTABLE[slot] && this.bulk !== undefined) return this.bulk.remove(storeKey(slot, ref));
     return this.store.remove(storeKey(slot, ref));
   }
 }
